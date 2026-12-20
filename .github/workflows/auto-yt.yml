@@ -171,22 +171,11 @@ jobs:
           echo "Ready to patch YouTube v${SELECTED_VERSION}:"
           ls -lh youtube.apk
 
-      - name: Generate temporary keystore, patch APK, and verify signature
+      - name: Patch APK and ensure valid signature
         run: |
           set -euo pipefail
           OUT_APK="YouTube-ReVanced-v${YT_VERSION}.apk"
           echo "OUT_APK=$OUT_APK" >> "$GITHUB_ENV"
-
-          keytool -genkeypair -v \
-            -keystore revanced-temp.keystore \
-            -storetype PKCS12 \
-            -alias "$KEYSTORE_ALIAS" \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass "$KEYSTORE_PASS" \
-            -keypass "$KEYSTORE_PASS" \
-            -dname "CN=ReVanced, OU=AutoBuild, O=ReVanced, L=Internet, ST=Internet, C=US"
 
           PATCH_HELP=$(java -jar revanced-cli.jar patch 2>&1 || true)
           if [[ "$PATCH_HELP" == *"-b"* && "$PATCH_HELP" == *"-p"* ]]; then
@@ -195,18 +184,25 @@ jobs:
             PATCH_ARGS=(-p patches.rvp)
           fi
 
-          java -jar revanced-cli.jar patch \
+          java -Xmx4g -jar revanced-cli.jar patch \
             "${PATCH_ARGS[@]}" \
-            --keystore revanced-temp.keystore \
-            --keystore-password "$KEYSTORE_PASS" \
-            --keystore-entry-alias "$KEYSTORE_ALIAS" \
-            --keystore-entry-password "$KEYSTORE_PASS" \
             --purge \
             -o "$OUT_APK" \
             youtube.apk
 
           if ! apksigner verify "$OUT_APK" >/dev/null 2>&1; then
-            echo "Signing APK with apksigner..."
+            echo "APK not signed by CLI, generating temporary keystore and signing with apksigner..."
+            keytool -genkeypair -v \
+              -keystore revanced-temp.keystore \
+              -storetype PKCS12 \
+              -alias "$KEYSTORE_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KEYSTORE_PASS" \
+              -keypass "$KEYSTORE_PASS" \
+              -dname "CN=ReVanced, OU=AutoBuild, O=ReVanced, L=Internet, ST=Internet, C=US"
+
             apksigner sign \
               --ks revanced-temp.keystore \
               --ks-pass "pass:${KEYSTORE_PASS}" \
