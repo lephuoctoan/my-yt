@@ -12,7 +12,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       KEYSTORE_PASS: revanced123
-      KEYSTORE_ALIAS: revanced
+      KEYSTORE_ALIAS: ReVanced Key
 
     steps:
       - name: Checkout repository
@@ -47,10 +47,10 @@ jobs:
           echo "CLI_VER=$CLI_VER" >> "$GITHUB_ENV"
 
           echo "Fetching latest revanced-patches (.rvp)..."
-          PATCHES_VER="latest"
+          PATCHES_VER="v5-latest"
           PATCHES_URL=""
           if PATCHES_JSON=$(curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/ReVanced/revanced-patches/releases/latest" 2>/dev/null); then
-            PATCHES_VER=$(echo "$PATCHES_JSON" | jq -r '.tag_name // "latest"')
+            PATCHES_VER=$(echo "$PATCHES_JSON" | jq -r '.tag_name // "v5-latest"')
             PATCHES_URL=$(echo "$PATCHES_JSON" | jq -r '.assets[]? | select(.name | endswith(".rvp")) | .browser_download_url' | head -n 1)
           fi
 
@@ -70,24 +70,34 @@ jobs:
       - name: Detect compatible YouTube version
         run: |
           set -euo pipefail
-          VER_OUT=$(java -jar revanced-cli.jar list-versions -f com.google.android.youtube patches.rvp 2>&1 || true)
+          HELP_OUT=$(java -jar revanced-cli.jar list-versions 2>&1 || true)
+
+          if [[ "$HELP_OUT" == *"-b"* && "$HELP_OUT" == *"-p"* ]]; then
+            VER_OUT=$(java -jar revanced-cli.jar list-versions -f com.google.android.youtube -bp patches.rvp 2>&1 || true)
+          else
+            VER_OUT=$(java -jar revanced-cli.jar list-versions -f com.google.android.youtube patches.rvp 2>&1 || true)
+          fi
+
           echo "$VER_OUT"
 
-          YT_VERSION=$(python3 -c '
-          import re, sys
-          text = sys.stdin.read()
-          scored = re.findall(r"(\d+\.\d+\.\d+)\s*\((\d+)\s+patch", text)
-          if scored:
-              max_p = max(int(c) for _, c in scored)
-              best = [v for v, c in scored if int(c) == max_p]
-              best.sort(key=lambda s: tuple(map(int, s.split("."))))
-              print(best[-1])
+          YT_VERSION=$(python3 - "$VER_OUT" << 'EOF'
+          import re
+          import sys
+
+          text = sys.argv[1]
+          matches = re.findall(r'(\d+\.\d+\.\d+)\s*\((\d+)\s+patch', text)
+          if matches:
+              max_patches = max(int(count) for _, count in matches)
+              candidates = [ver for ver, count in matches if int(count) == max_patches]
+              best = max(candidates, key=lambda v: tuple(int(x) for x in v.split('.')))
+              print(best)
           else:
-              vers = re.findall(r"(?m)^\s*(\d+\.\d+\.\d+)\b", text)
-              if vers:
-                  vers.sort(key=lambda s: tuple(map(int, s.split("."))))
-                  print(vers[-1])
-          ' <<< "$VER_OUT")
+              versions = re.findall(r'\b\d+\.\d+\.\d+\b', text)
+              if versions:
+                  best = max(versions, key=lambda v: tuple(int(x) for x in v.split('.')))
+                  print(best)
+          EOF
+          )
 
           if [ -z "$YT_VERSION" ]; then
             echo "ERROR: Could not detect a compatible YouTube version from patches.rvp."
@@ -223,8 +233,15 @@ jobs:
             -keypass "$KEYSTORE_PASS" \
             -dname "CN=ReVanced, OU=AutoBuild, O=ReVanced, L=Internet, ST=Internet, C=US"
 
+          PATCH_HELP=$(java -jar revanced-cli.jar patch 2>&1 || true)
+          if [[ "$PATCH_HELP" == *"-b"* && "$PATCH_HELP" == *"-p"* ]]; then
+            PATCH_ARGS=(-bp patches.rvp)
+          else
+            PATCH_ARGS=(-p patches.rvp)
+          fi
+
           java -jar revanced-cli.jar patch \
-            -p patches.rvp \
+            "${PATCH_ARGS[@]}" \
             --keystore revanced-temp.keystore \
             --keystore-password "$KEYSTORE_PASS" \
             --keystore-entry-alias "$KEYSTORE_ALIAS" \
