@@ -27,8 +27,7 @@ jobs:
       - name: Install required system and Python tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl jq unzip zip python3 python3-pip apksigner
-          pip3 install --break-system-packages requests beautifulsoup4 lxml
+          sudo apt-get install -y curl jq unzip zip python3 apksigner
 
       - name: Download latest ReVanced CLI and Patches (.rvp)
         run: |
@@ -39,10 +38,6 @@ jobs:
           CLI_JSON=$(curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/ReVanced/revanced-cli/releases/latest")
           CLI_VER=$(echo "$CLI_JSON" | jq -r '.tag_name')
           CLI_URL=$(echo "$CLI_JSON" | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
-          if [ -z "$CLI_URL" ] || [ "$CLI_URL" = "null" ]; then
-            echo "ERROR: Could not find revanced-cli .jar asset."
-            exit 1
-          fi
           curl -fSL -o revanced-cli.jar "$CLI_URL"
           echo "CLI_VER=$CLI_VER" >> "$GITHUB_ENV"
 
@@ -57,17 +52,14 @@ jobs:
           if [ -n "$PATCHES_URL" ] && [ "$PATCHES_URL" != "null" ]; then
             curl -fSL -o patches.rvp "$PATCHES_URL"
           else
-            echo "GitHub release .rvp not found, falling back to official ReVanced API..."
+            echo "Falling back to official ReVanced API for patches.rvp..."
             curl -fSL -o patches.rvp "https://api.revanced.app/v5/patches.rvp"
           fi
 
-          if [ ! -s patches.rvp ]; then
-            echo "ERROR: Downloaded patches.rvp is empty."
-            exit 1
-          fi
+          test -s patches.rvp
           echo "PATCHES_VER=$PATCHES_VER" >> "$GITHUB_ENV"
 
-      - name: Detect compatible YouTube version
+      - name: Detect compatible YouTube versions
         run: |
           set -euo pipefail
           HELP_OUT=$(java -jar revanced-cli.jar list-versions 2>&1 || true)
@@ -80,7 +72,7 @@ jobs:
 
           echo "$VER_OUT"
 
-          YT_VERSION=$(python3 - "$VER_OUT" << 'EOF'
+          YT_VERSIONS=$(python3 - "$VER_OUT" << 'EOF'
           import re
           import sys
 
@@ -88,132 +80,95 @@ jobs:
           matches = re.findall(r'(\d+\.\d+\.\d+)\s*\((\d+)\s+patch', text)
           if matches:
               max_patches = max(int(count) for _, count in matches)
-              candidates = [ver for ver, count in matches if int(count) == max_patches]
-              best = max(candidates, key=lambda v: tuple(int(x) for x in v.split('.')))
-              print(best)
+              candidates = sorted(
+                  {ver for ver, count in matches if int(count) == max_patches},
+                  key=lambda v: tuple(int(x) for x in v.split('.')),
+                  reverse=True,
+              )
+              print(" ".join(candidates))
           else:
-              versions = re.findall(r'\b\d+\.\d+\.\d+\b', text)
-              if versions:
-                  best = max(versions, key=lambda v: tuple(int(x) for x in v.split('.')))
-                  print(best)
+              versions = sorted(
+                  set(re.findall(r'\b\d+\.\d+\.\d+\b', text)),
+                  key=lambda v: tuple(int(x) for x in v.split('.')),
+                  reverse=True,
+              )
+              print(" ".join(versions))
           EOF
           )
 
-          if [ -z "$YT_VERSION" ]; then
-            echo "ERROR: Could not detect a compatible YouTube version from patches.rvp."
+          if [ -z "$YT_VERSIONS" ]; then
+            echo "ERROR: Could not detect compatible YouTube versions."
             exit 1
           fi
 
-          echo "Detected compatible YouTube version: $YT_VERSION"
-          echo "YT_VERSION=$YT_VERSION" >> "$GITHUB_ENV"
+          echo "Compatible versions (newest first): $YT_VERSIONS"
+          echo "YT_VERSIONS=$YT_VERSIONS" >> "$GITHUB_ENV"
 
-      - name: Download stock YouTube APK (nodpi, standalone)
+      - name: Download stock YouTube APK (Aptoide direct + apkeep fallback)
         run: |
           set -euo pipefail
           AUTH_HEADER="Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}"
+          SELECTED_VERSION=""
 
-          cat << 'EOF' > download_apkmirror.py
-          import os
-          import sys
-          import requests
-          from bs4 import BeautifulSoup
+          echo "Checking Aptoide API for a matching standalone APK..."
+          APTOIDE_VERS=$(curl -fsSL "https://ws75.aptoide.com/api/7/app/getVersions/package_name=com.google.android.youtube/limit=30" || echo "{}")
 
-          version = os.environ["YT_VERSION"]
-          slug = version.replace(".", "-")
-          base_url = "https://www.apkmirror.com"
-          release_url = f"{base_url}/apk/google-inc/youtube/youtube-{slug}-release/"
+          for VER in $YT_VERSIONS; do
+            APP_ID=$(echo "$APTOIDE_VERS" | jq -r --arg v "$VER" '.list[]? | select(.file.vername == $v) | .id' | head -n 1)
+            if [ -n "$APP_ID" ] && [ "$APP_ID" != "null" ]; then
+              echo "Found YouTube v${VER} on Aptoide (app_id=${APP_ID}). Fetching direct APK URL..."
+              APK_URL=$(curl -fsSL "https://ws75.aptoide.com/api/7/app/get/app_id=${APP_ID}" | jq -r '.nodes.meta.data.file.path // empty')
+              if [ -n "$APK_URL" ]; then
+                echo "Downloading from: $APK_URL"
+                if curl -fSL -o youtube.apk "$APK_URL" && unzip -t youtube.apk >/dev/null 2>&1; then
+                  SELECTED_VERSION="$VER"
+                  echo "Successfully downloaded standalone APK v${VER} from Aptoide."
+                  break
+                fi
+                rm -f youtube.apk
+              fi
+            fi
+          done
 
-          session = requests.Session()
-          session.headers.update({
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-              "Accept-Language": "en-US,en;q=0.9",
-          })
-
-          print(f"Trying APKMirror: {release_url}")
-          r = session.get(release_url, timeout=30)
-          r.raise_for_status()
-          soup = BeautifulSoup(r.text, "lxml")
-
-          variant_url = None
-          for row in soup.select(".table-row"):
-              text = row.get_text(" ", strip=True).lower()
-              badge = row.select_one(".apkm-badge")
-              badge_text = badge.get_text(strip=True).upper() if badge else ""
-              if badge_text == "APK" and "nodpi" in text and "bundle" not in text:
-                  link = row.select_one("a.accent_color[href]")
-                  if link:
-                      variant_url = base_url + link["href"]
-                      break
-
-          if not variant_url:
-              print("No standalone nodpi APK found on APKMirror page.")
-              sys.exit(1)
-
-          print(f"Found nodpi APK variant: {variant_url}")
-          r2 = session.get(variant_url, timeout=30)
-          r2.raise_for_status()
-          soup2 = BeautifulSoup(r2.text, "lxml")
-
-          dl_btn = soup2.select_one("a.downloadButton[href]")
-          if not dl_btn:
-              print("Download button not found on variant page.")
-              sys.exit(1)
-
-          dl_page_url = base_url + dl_btn["href"] if dl_btn["href"].startswith("/") else dl_btn["href"]
-          r3 = session.get(dl_page_url, timeout=30)
-          r3.raise_for_status()
-          soup3 = BeautifulSoup(r3.text, "lxml")
-
-          direct_link = soup3.select_one("a[href*='download.php?id=']")
-          if not direct_link:
-              print("Direct download link not found.")
-              sys.exit(1)
-
-          final_url = base_url + direct_link["href"] if direct_link["href"].startswith("/") else direct_link["href"]
-          print(f"Downloading APK from: {final_url}")
-          with session.get(final_url, stream=True, timeout=180) as apk_res:
-              apk_res.raise_for_status()
-              with open("youtube.apk", "wb") as f:
-                  for chunk in apk_res.iter_content(chunk_size=1024 * 1024):
-                      if chunk:
-                          f.write(chunk)
-          print("APKMirror download complete.")
-          EOF
-
-          if python3 download_apkmirror.py && unzip -t youtube.apk >/dev/null 2>&1; then
-            echo "Successfully downloaded standalone nodpi APK from APKMirror."
-          else
-            echo "APKMirror unavailable or blocked. Falling back to apkeep (APKPure)..."
-            rm -f youtube.apk
+          if [ -z "$SELECTED_VERSION" ]; then
+            echo "Aptoide had no matching version. Falling back to apkeep (APKPure)..."
             APKEEP_URL=$(curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/EFForg/apkeep/releases/latest" \
               | jq -r '.assets[] | select(.name == "apkeep-x86_64-unknown-linux-gnu") | .browser_download_url' | head -n 1)
             curl -fSL -o apkeep "$APKEEP_URL"
             chmod +x apkeep
 
-            mkdir -p dl
-            ./apkeep -a "com.google.android.youtube@${YT_VERSION}" -d apk-pure ./dl
-
-            FOUND_APK=$(find ./dl -maxdepth 1 -type f -name "*.apk" | head -n 1 || true)
-            FOUND_XAPK=$(find ./dl -maxdepth 1 -type f -name "*.xapk" | head -n 1 || true)
-
-            if [ -n "$FOUND_APK" ]; then
-              mv "$FOUND_APK" youtube.apk
-            elif [ -n "$FOUND_XAPK" ]; then
-              echo "APKPure returned an XAPK bundle. Merging into standalone APK with APKEditor..."
-              APKEDITOR_URL=$(curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/REAndroid/APKEditor/releases/latest" \
-                | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
-              curl -fSL -o apkeditor.jar "$APKEDITOR_URL"
-              java -jar apkeditor.jar m -i "$FOUND_XAPK" -o youtube.apk
-            else
-              echo "ERROR: apkeep failed to download YouTube v${YT_VERSION}."
-              exit 1
-            fi
+            for VER in $YT_VERSIONS; do
+              rm -rf dl && mkdir -p dl
+              echo "Trying apkeep for YouTube v${VER}..."
+              if ./apkeep -a "com.google.android.youtube@${VER}" -d apk-pure ./dl; then
+                FOUND_APK=$(find ./dl -maxdepth 1 -type f -name "*.apk" | head -n 1 || true)
+                FOUND_XAPK=$(find ./dl -maxdepth 1 -type f -name "*.xapk" | head -n 1 || true)
+                if [ -n "$FOUND_APK" ]; then
+                  mv "$FOUND_APK" youtube.apk
+                  SELECTED_VERSION="$VER"
+                  break
+                elif [ -n "$FOUND_XAPK" ]; then
+                  echo "Merging XAPK with APKEditor..."
+                  if [ ! -f apkeditor.jar ]; then
+                    APKEDITOR_URL=$(curl -fsSL -H "$AUTH_HEADER" "https://api.github.com/repos/REAndroid/APKEditor/releases/latest" \
+                      | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
+                    curl -fSL -o apkeditor.jar "$APKEDITOR_URL"
+                  fi
+                  java -jar apkeditor.jar m -i "$FOUND_XAPK" -o youtube.apk
+                  SELECTED_VERSION="$VER"
+                  break
+                fi
+              fi
+            done
           fi
 
-          if [ ! -s youtube.apk ] || ! unzip -t youtube.apk >/dev/null 2>&1; then
-            echo "ERROR: youtube.apk is missing or corrupted."
+          if [ -z "$SELECTED_VERSION" ] || [ ! -s youtube.apk ] || ! unzip -t youtube.apk >/dev/null 2>&1; then
+            echo "ERROR: Could not download any compatible YouTube APK."
             exit 1
           fi
+
+          echo "YT_VERSION=$SELECTED_VERSION" >> "$GITHUB_ENV"
+          echo "Ready to patch YouTube v${SELECTED_VERSION}:"
           ls -lh youtube.apk
 
       - name: Generate temporary keystore, patch APK, and verify signature
@@ -251,7 +206,7 @@ jobs:
             youtube.apk
 
           if ! apksigner verify "$OUT_APK" >/dev/null 2>&1; then
-            echo "APK not signed by CLI, signing manually with apksigner..."
+            echo "Signing APK with apksigner..."
             apksigner sign \
               --ks revanced-temp.keystore \
               --ks-pass "pass:${KEYSTORE_PASS}" \
